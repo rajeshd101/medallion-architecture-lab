@@ -13,20 +13,30 @@
 # MAGIC this notebook as a Python file. Copy the printed batch ID into Silver.
 
 # COMMAND ----------
-
+# Cell 1 — widgets
+# Reads the active catalog/schema so the widget defaults match the runtime, then creates one
+# text widget per setting. Widgets are created only when missing, so re-running this cell keeps
+# the value you entered and job-passed parameters stay authoritative.
 active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
+try:
+    existing_widgets = set(dbutils.widgets.getAll().keys())
+except Exception:
+    existing_widgets = set()  # older runtime without getAll(); create the widgets
 for name, default in {
-    "catalog": active_catalog,
-    "schema": active_schema,
-    "prefix": "stock_lab",
-    "symbols": "AAPL,MSFT,NVDA",
-    "start": "",
-    "end": "",
+    "catalog": active_catalog,   # default: the currently active catalog
+    "schema": active_schema,     # default: the currently active schema
+    "prefix": "stock_lab",       # default table prefix shared by all three layers
+    "symbols": "AAPL,MSFT,NVDA", # default ticker list (comma-separated)
+    "start": "",                 # default: blank means 90 days before the end date
+    "end": "",                   # default: blank means today
 }.items():
-    dbutils.widgets.text(name, default)
+    if name not in existing_widgets:
+        dbutils.widgets.text(name, default)
 
 # COMMAND ----------
-
+# Cell 2 — validate widgets and build the table reference
+# Checks catalog/schema/prefix against valid identifiers, refuses the system catalogs, and
+# builds the fully-qualified, backtick-quoted Bronze table reference.
 import re
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -48,6 +58,9 @@ bronze = f"`{catalog}`.`{schema}`.`{prefix}_bronze`"
 
 # COMMAND ----------
 
+# Cell 3 — fetch and validate
+# Downloads one snapshot page per ticker, validates the response metadata, and confirms the
+# batch shape (one batch ID, one page per ticker).
 page_fields = ("batch_id", "source", "symbol", "bar_interval", "requested_from",
                "requested_to_exclusive", "fetched_at", "payload")
 page_schema = T.StructType([T.StructField(name, T.StringType()) for name in page_fields])
@@ -88,6 +101,8 @@ except Exception as exc:
 pages = spark.createDataFrame([tuple(page[name] for name in page_fields) for page in snapshots],
                               page_schema)
 
+# A page is invalid if any field is blank, the source/interval/symbol are wrong, or the
+# requested date range is malformed.
 invalid_page = F.lit(False)
 for name in page_fields:
     invalid_page = invalid_page | F.col(name).isNull() | (F.trim(F.col(name)) == "")
@@ -112,7 +127,9 @@ batch_id = batches[0]["batch_id"]
 # MAGIC Identical downloads get the same batch ID. The insert-only `MERGE` keeps the first copy.
 
 # COMMAND ----------
-
+# Cell 4 — write the snapshot
+# Creates the Bronze table if needed, inserts any new pages (insert-only MERGE), prints and
+# publishes the batch ID, and shows the saved rows.
 spark.sql(f"""
 CREATE TABLE IF NOT EXISTS {bronze} (
   batch_id STRING NOT NULL, source STRING NOT NULL, symbol STRING NOT NULL,
@@ -127,5 +144,10 @@ spark.sql(f"""
   WHEN NOT MATCHED THEN INSERT *
 """)
 print(f"Bronze batch ID for Silver: {batch_id}")
+# Publish the batch ID to downstream tasks via the job task-value API (a no-op in interactive runs).
+try:
+    dbutils.jobs.taskValues.set("batch_id", batch_id)
+except Exception as exc:
+    print(f"batch_id not published (not running inside a job): {type(exc).__name__}")
 display(spark.table(bronze).where(F.col("batch_id") == batch_id)
         .select("source", "symbol", "requested_from", "requested_to_exclusive").orderBy("symbol"))

@@ -9,20 +9,32 @@
 # MAGIC Rerun Silver with the same ID to replay the snapshot from the Bronze Delta table without calling Yahoo.
 
 # COMMAND ----------
-
+# Cell 1 — widgets
+# Reads the active catalog/schema so the widget defaults match the runtime, then creates one
+# text widget per setting and the two demo dropdowns. Widgets are created only when missing,
+# so re-running this cell keeps the value you entered and job-passed parameters stay authoritative.
 active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
+try:
+    existing_widgets = set(dbutils.widgets.getAll().keys())
+except Exception:
+    existing_widgets = set()  # older runtime without getAll(); create the widgets
 for name, default in {
-    "catalog": active_catalog,
-    "schema": active_schema,
-    "prefix": "stock_lab",
-    "batch_id": "",
+    "catalog": active_catalog,   # default: the currently active catalog
+    "schema": active_schema,     # default: the currently active schema
+    "prefix": "stock_lab",       # default table prefix shared by all three layers
+    "batch_id": "",              # must be pasted from Bronze or published by the job
 }.items():
-    dbutils.widgets.text(name, default)
-dbutils.widgets.dropdown("inject_bad_bar", "yes", ["yes", "no"])
-dbutils.widgets.dropdown("run_storage_lab", "no", ["yes", "no"])
+    if name not in existing_widgets:
+        dbutils.widgets.text(name, default)
+if "inject_bad_bar" not in existing_widgets:
+    dbutils.widgets.dropdown("inject_bad_bar", "yes", ["yes", "no"])  # optional negative-volume demo
+if "run_storage_lab" not in existing_widgets:
+    dbutils.widgets.dropdown("run_storage_lab", "no", ["yes", "no"])  # optional layout comparison
 
 # COMMAND ----------
-
+# Cell 2 — validate widgets and load the batch
+# Checks catalog/schema/prefix against valid identifiers, resolves batch_id from the job
+# task-value API (falling back to the widget for interactive runs), and loads the batch.
 import re
 
 from pyspark.sql import functions as F, Window
@@ -37,9 +49,14 @@ def table(suffix):
     return f"`{catalog}`.`{schema}`.`{prefix}_{suffix}`"
 
 bronze, silver, quarantine = (table(s) for s in ("bronze", "silver", "quarantine"))
-batch_id = dbutils.widgets.get("batch_id").strip()
+try:
+    batch_id = dbutils.jobs.taskValues.get("batch_id") or ""
+except Exception:
+    batch_id = ""  # not running inside a job; fall back to the widget
 if not batch_id:
-    raise ValueError("Set the batch_id widget to the ID printed by Bronze.")
+    batch_id = dbutils.widgets.get("batch_id").strip()
+if not batch_id:
+    raise ValueError("Set the batch_id widget to the ID printed by Bronze, or run via a job that publishes it.")
 inject_bad_bar = dbutils.widgets.get("inject_bad_bar") == "yes"
 if not spark.catalog.tableExists(bronze):
     raise ValueError(f"Run Bronze first with these settings: {bronze}")
@@ -56,7 +73,9 @@ if not batch.take(1):
 # MAGIC The optional negative-volume test leaves Bronze unchanged.
 
 # COMMAND ----------
-
+# Cell 3 — classify and quarantine
+# Expands each payload into bar rows, appends the optional negative-volume probe, and
+# classifies each row (unparseable, bad date, invalid OHLCV, conflicting key).
 prices = ("open", "high", "low", "close", "volume")
 bar_schema = "array<struct<date:string,open:double,high:double,low:double,close:double,volume:double>>"
 key = ("source", "symbol", "bar_interval", "bar_date")
@@ -132,7 +151,9 @@ if inject_bad_bar:
 # MAGIC Replaying an older batch can restore older values for overlapping keys.
 
 # COMMAND ----------
-
+# Cell 4 — write quarantine and Silver
+# Creates/updates the quarantine and Silver tables, applies the CHECK constraint once, and
+# merges the accepted bars (one row per bar key).
 spark.sql(f"""
 CREATE TABLE IF NOT EXISTS {quarantine} (
   source STRING, symbol STRING, bar_interval STRING, bar_date DATE,
@@ -193,7 +214,9 @@ if inject_bad_bar:
 # MAGIC table before and after `OPTIMIZE`. The sample is too small to measure query speed.
 
 # COMMAND ----------
-
+# Cell 5 — optional layout comparison (run_storage_lab = "yes" only)
+# Rebuilds both layouts from the accepted bars, checks they hold identical rows, compacts the
+# unpartitioned layout, and prints the physical plan for the same month filter.
 if dbutils.widgets.get("run_storage_lab") == "yes":
     snapshot = stored.join(accepted.select(*key), list(key), "left_semi").select(*columns).withColumn(
         "bar_month", F.trunc("bar_date", "month")

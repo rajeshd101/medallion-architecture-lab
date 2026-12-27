@@ -9,17 +9,27 @@
 # MAGIC Delta table from all current Silver rows, with one row per source, ticker, interval, and month.
 
 # COMMAND ----------
-
+# Cell 1 — widgets
+# Reads the active catalog/schema so the widget defaults match the runtime, then creates one
+# text widget per setting. Widgets are created only when missing, so re-running this cell keeps
+# the value you entered and job-passed parameters stay authoritative.
 active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
+try:
+    existing_widgets = set(dbutils.widgets.getAll().keys())
+except Exception:
+    existing_widgets = set()  # older runtime without getAll(); create the widgets
 for name, default in {
-    "catalog": active_catalog,
-    "schema": active_schema,
-    "prefix": "stock_lab",
+    "catalog": active_catalog,   # default: the currently active catalog
+    "schema": active_schema,     # default: the currently active schema
+    "prefix": "stock_lab",       # default table prefix shared by all three layers
 }.items():
-    dbutils.widgets.text(name, default)
+    if name not in existing_widgets:
+        dbutils.widgets.text(name, default)
 
 # COMMAND ----------
-
+# Cell 2 — validate widgets and build the table references
+# Checks catalog/schema/prefix against valid identifiers and builds the Silver/Gold table
+# references; fails fast if Silver does not exist.
 import re
 
 catalog, schema, prefix = (dbutils.widgets.get(k).strip() for k in ("catalog", "schema", "prefix"))
@@ -44,7 +54,9 @@ if not spark.catalog.tableExists(silver):
 # MAGIC does not include dividends.
 
 # COMMAND ----------
-
+# Cell 3 — rebuild Gold
+# CREATE OR REPLACE: one row per source, ticker, interval, and month, then reconcile the
+# session count against Silver and display the summary.
 spark.sql(f"""
 CREATE OR REPLACE TABLE {gold} USING DELTA AS
 WITH monthly AS (
