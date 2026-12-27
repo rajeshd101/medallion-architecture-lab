@@ -1,10 +1,15 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# ///
 # MAGIC %md
 # MAGIC # Gold: build a monthly stock summary
 # MAGIC Use the same catalog, schema, and prefix as Silver. This notebook rebuilds a managed
 # MAGIC Delta table from all current Silver rows, with one row per source, ticker, interval, and month.
 
 # COMMAND ----------
+
 active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
 for name, default in {
     "catalog": active_catalog,
@@ -14,6 +19,7 @@ for name, default in {
     dbutils.widgets.text(name, default)
 
 # COMMAND ----------
+
 import re
 
 catalog, schema, prefix = (dbutils.widgets.get(k).strip() for k in ("catalog", "schema", "prefix"))
@@ -30,6 +36,7 @@ if not spark.catalog.tableExists(silver):
     raise ValueError(f"Run Silver first with these settings: {silver}")
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Aggregate the available sessions
 # MAGIC `close_change_pct` compares the first and last available closes in each month. It is
@@ -37,6 +44,7 @@ if not spark.catalog.tableExists(silver):
 # MAGIC does not include dividends.
 
 # COMMAND ----------
+
 spark.sql(f"""
 CREATE OR REPLACE TABLE {gold} USING DELTA AS
 WITH monthly AS (

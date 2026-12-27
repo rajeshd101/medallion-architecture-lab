@@ -1,4 +1,11 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# dependencies = [
+#   "yfinance",
+# ]
+# ///
 # MAGIC %md
 # MAGIC # Bronze: ingest stock snapshots
 # MAGIC Run on Databricks serverless compute to fetch daily bars from Yahoo Finance.
@@ -6,6 +13,7 @@
 # MAGIC this notebook as a Python file. Copy the printed batch ID into Silver.
 
 # COMMAND ----------
+
 active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
 for name, default in {
     "catalog": active_catalog,
@@ -18,6 +26,7 @@ for name, default in {
     dbutils.widgets.text(name, default)
 
 # COMMAND ----------
+
 import re
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -32,6 +41,13 @@ if catalog.lower() in {"hive_metastore", "spark_catalog"}:
 bronze = f"`{catalog}`.`{schema}`.`{prefix}_bronze`"
 
 # COMMAND ----------
+
+# MAGIC
+# MAGIC %pip install yfinance==1.9.0
+# MAGIC
+
+# COMMAND ----------
+
 page_fields = ("batch_id", "source", "symbol", "bar_interval", "requested_from",
                "requested_to_exclusive", "fetched_at", "payload")
 page_schema = T.StructType([T.StructField(name, T.StringType()) for name in page_fields])
@@ -90,11 +106,13 @@ if len(batches) != 1 or pages.groupBy("symbol").count().where("count > 1").take(
 batch_id = batches[0]["batch_id"]
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Save the snapshot
 # MAGIC Identical downloads get the same batch ID. The insert-only `MERGE` keeps the first copy.
 
 # COMMAND ----------
+
 spark.sql(f"""
 CREATE TABLE IF NOT EXISTS {bronze} (
   batch_id STRING NOT NULL, source STRING NOT NULL, symbol STRING NOT NULL,
