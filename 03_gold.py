@@ -42,6 +42,7 @@ def table(suffix):
     return f"`{catalog}`.`{schema}`.`{prefix}_{suffix}`"
 
 silver, gold = table("silver"), table("gold_monthly")
+crossovers = table("gold_crossovers")
 if not spark.catalog.tableExists(silver):
     raise ValueError(f"Run Silver first with these settings: {silver}")
 
@@ -52,6 +53,10 @@ if not spark.catalog.tableExists(silver):
 # MAGIC `close_change_pct` compares the first and last available closes in each month. It is
 # MAGIC null when only one session is available. Months can be partial, and the change
 # MAGIC does not include dividends.
+# MAGIC
+# MAGIC ## Crossover events
+# MAGIC Golden and death crosses are computed from the accepted Silver bars only, with both
+# MAGIC averages required on both sessions of a comparison. Equal values never signal.
 
 # COMMAND ----------
 # Cell 3 — rebuild Gold
@@ -85,3 +90,57 @@ covered = summary.agg({"observed_sessions": "sum"}).first()[0] or 0
 assert covered == spark.table(silver).count(), "Gold session counts do not reconcile to Silver."
 print(f"Gold contains {summary.count()} monthly rows covering {covered} Silver bars.")
 display(summary.orderBy("source", "symbol", "bar_month"))
+
+# COMMAND ----------
+# Cell 4 — crossover events
+# Partitions each ticker series, computes the 50- and 200-session simple moving averages of
+# close over the accepted Silver bars, and emits one golden_cross or death_cross per session
+# transition. The table is published even when it has no events.
+spark.sql(f"""
+CREATE OR REPLACE TABLE {crossovers} USING DELTA AS
+WITH series AS (
+  SELECT
+    source, symbol, bar_interval, bar_date, close,
+    CASE WHEN COUNT(close) OVER (
+        PARTITION BY source, symbol, bar_interval ORDER BY bar_date
+        ROWS BETWEEN 49 PRECEDING AND CURRENT ROW
+      ) = 50
+      THEN AVG(close) OVER (
+        PARTITION BY source, symbol, bar_interval ORDER BY bar_date
+        ROWS BETWEEN 49 PRECEDING AND CURRENT ROW
+      )
+    END AS sma_50,
+    CASE WHEN COUNT(close) OVER (
+        PARTITION BY source, symbol, bar_interval ORDER BY bar_date
+        ROWS BETWEEN 199 PRECEDING AND CURRENT ROW
+      ) = 200
+      THEN AVG(close) OVER (
+        PARTITION BY source, symbol, bar_interval ORDER BY bar_date
+        ROWS BETWEEN 199 PRECEDING AND CURRENT ROW
+      )
+    END AS sma_200
+  FROM {silver}
+),
+with_lag AS (
+  SELECT
+    source, symbol, bar_interval, bar_date, sma_50, sma_200,
+    LAG(sma_50) OVER (PARTITION BY source, symbol, bar_interval ORDER BY bar_date) AS prev_sma_50,
+    LAG(sma_200) OVER (PARTITION BY source, symbol, bar_interval ORDER BY bar_date) AS prev_sma_200
+  FROM series
+)
+SELECT source, symbol, bar_interval, bar_date, sma_50, sma_200, signal_type
+FROM (
+  SELECT
+    source, symbol, bar_interval, bar_date, sma_50, sma_200,
+    CASE
+      WHEN prev_sma_50 <= prev_sma_200 AND sma_50 > sma_200 THEN 'golden_cross'
+      WHEN prev_sma_50 >= prev_sma_200 AND sma_50 < sma_200 THEN 'death_cross'
+    END AS signal_type
+  FROM with_lag
+)
+WHERE signal_type IS NOT NULL
+""")
+
+cross_summary = spark.table(crossovers)
+print(f"Crossover events: {cross_summary.count()}")
+display(cross_summary.orderBy("source", "symbol", "bar_date"))

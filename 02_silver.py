@@ -33,8 +33,8 @@ if "run_storage_lab" not in existing_widgets:
 
 # COMMAND ----------
 # Cell 2 — validate widgets and load the batch
-# Checks catalog/schema/prefix against valid identifiers, resolves batch_id from the job
-# task-value API (falling back to the widget for interactive runs), and loads the batch.
+# Checks catalog/schema/prefix against valid identifiers, resolves batch_id from the widget
+# (job-passed parameter in the job, or the value pasted for interactive runs), and loads the batch.
 import re
 
 from pyspark.sql import functions as F, Window
@@ -49,12 +49,9 @@ def table(suffix):
     return f"`{catalog}`.`{schema}`.`{prefix}_{suffix}`"
 
 bronze, silver, quarantine = (table(s) for s in ("bronze", "silver", "quarantine"))
-try:
-    batch_id = dbutils.jobs.taskValues.get("batch_id") or ""
-except Exception:
-    batch_id = ""  # not running inside a job; fall back to the widget
-if not batch_id:
-    batch_id = dbutils.widgets.get("batch_id").strip()
+# Job context: the job passes batch_id as a notebook parameter (dynamic value reference).
+# Interactive runs: the widget is created with default "" and the user pastes the printed ID.
+batch_id = dbutils.widgets.get("batch_id").strip()
 if not batch_id:
     raise ValueError("Set the batch_id widget to the ID printed by Bronze, or run via a job that publishes it.")
 inject_bad_bar = dbutils.widgets.get("inject_bad_bar") == "yes"
@@ -69,13 +66,14 @@ if not batch.take(1):
 # MAGIC %md
 # MAGIC ## Classify and quarantine
 # MAGIC Collapse exact duplicates. Reject malformed records, dates outside the requested range,
-# MAGIC invalid OHLCV, and competing valid values for the same key in the batch.
+# MAGIC invalid OHLCV, weekend sessions, and fractional-volume bars; then detect competing
+# MAGIC valid values for the same key. Zero-volume bars stay accepted and are counted as warnings.
 # MAGIC The optional negative-volume test leaves Bronze unchanged.
 
 # COMMAND ----------
 # Cell 3 — classify and quarantine
-# Expands each payload into bar rows, appends the optional negative-volume probe, and
-# classifies each row (unparseable, bad date, invalid OHLCV, conflicting key).
+# Expands each payload into bar rows, appends the optional negative-volume probe, and classifies
+# each row (unparseable, bad date, invalid OHLCV, weekend, fractional volume, conflicting key).
 prices = ("open", "high", "low", "close", "volume")
 bar_schema = "array<struct<date:string,open:double,high:double,low:double,close:double,volume:double>>"
 key = ("source", "symbol", "bar_interval", "bar_date")
@@ -118,6 +116,10 @@ classified = bars.dropDuplicates().withColumn(
          AND bar_date < CAST(requested_to_exclusive AS DATE)
      """), F.lit(False)), F.lit("invalid_session_date"))
      .when(~F.coalesce(F.expr(valid), F.lit(False)), F.lit("invalid_ohlcv"))
+     # Weekend bar: an otherwise valid bar on Saturday or Sunday (dayofweek 7 = Saturday, 1 = Sunday).
+     .when(F.expr("dayofweek(bar_date) IN (1, 7)"), F.lit("weekend_session"))
+     # Fractional volume: an otherwise valid bar whose volume is not a whole number.
+     .when(F.expr("volume != floor(volume)"), F.lit("fractional_volume"))
 )
 classified = classified.withColumn(
     "valid_versions",
@@ -134,6 +136,9 @@ rejected = classified.where("reject_reason IS NOT NULL").select(
 )
 display(accepted.groupBy("source", "symbol").count().orderBy("source", "symbol"))
 display(rejected.groupBy("reject_reason").count())
+# Zero-volume bars stay accepted and count as sessions in Gold; report the warning count.
+zero_volume_count = accepted.where("volume = 0").count()
+print(f"zero_volume warnings: {zero_volume_count}")
 missing_symbols = batch.select("source", "symbol").distinct().join(
     accepted.select("source", "symbol").distinct(), ["source", "symbol"], "left_anti"
 ).take(10)
