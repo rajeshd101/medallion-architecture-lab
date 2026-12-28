@@ -13,10 +13,12 @@
 # MAGIC this notebook as a Python file. Copy the printed batch ID into Silver.
 
 # COMMAND ----------
+
 # Cell 1 — widgets
 # Reads the active catalog/schema so the widget defaults match the runtime, then creates one
 # text widget per setting. Widgets are created only when missing, so re-running this cell keeps
 # the value you entered and job-passed parameters stay authoritative.
+%pip install yfinance==1.9.0
 active_catalog, active_schema = spark.sql("SELECT current_catalog(), current_schema()").first()
 try:
     existing_widgets = set(dbutils.widgets.getAll().keys())
@@ -34,6 +36,7 @@ for name, default in {
         dbutils.widgets.text(name, default)
 
 # COMMAND ----------
+
 # Cell 2 — validate widgets and build the table reference
 # Checks catalog/schema/prefix against valid identifiers, refuses the system catalogs, and
 # builds the fully-qualified, backtick-quoted Bronze table reference.
@@ -49,12 +52,6 @@ if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", x) for x in (catalog, sch
 if catalog.lower() in {"hive_metastore", "spark_catalog"}:
     raise ValueError("Set the catalog widget to a writable Unity Catalog catalog from Catalog Explorer.")
 bronze = f"`{catalog}`.`{schema}`.`{prefix}_bronze`"
-
-# COMMAND ----------
-
-# MAGIC
-# MAGIC %pip install yfinance==1.9.0
-# MAGIC
 
 # COMMAND ----------
 
@@ -127,6 +124,7 @@ batch_id = batches[0]["batch_id"]
 # MAGIC Identical downloads get the same batch ID. The insert-only `MERGE` keeps the first copy.
 
 # COMMAND ----------
+
 # Cell 4 — write the snapshot
 # Creates the Bronze table if needed, inserts any new pages (insert-only MERGE), prints and
 # publishes the batch ID, and shows the saved rows.
